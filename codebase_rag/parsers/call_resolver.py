@@ -852,24 +852,31 @@ class CallResolver:
         of the chain's first call."""
         self.last_resolution = cs.EdgeResolution.EXACT
         self.last_bound_member = None
-        result = self._reject_class_via_value_receiver(
-            self._redirect_protocol_method(
-                self._resolve_function_call(
-                    call_name,
-                    module_qn,
-                    local_var_types,
-                    class_context,
-                    caller_qn,
-                    language,
-                    call_point,
-                    constructing,
-                    receiver,
-                )
+        result = self._reject_untyped_receiver_own_method(
+            self._reject_class_via_value_receiver(
+                self._redirect_protocol_method(
+                    self._resolve_function_call(
+                        call_name,
+                        module_qn,
+                        local_var_types,
+                        class_context,
+                        caller_qn,
+                        language,
+                        call_point,
+                        constructing,
+                        receiver,
+                    )
+                ),
+                call_name,
+                module_qn,
+                class_context,
+                local_var_types,
+                language,
             ),
             call_name,
             module_qn,
-            class_context,
             local_var_types,
+            class_context,
             language,
         )
         # The probes filter their name-based candidates by crate already;
@@ -889,6 +896,74 @@ class CallResolver:
             # (`payload` -> `Payload`): a guess, never an exact binding (#2608).
             self.last_resolution = cs.EdgeResolution.HEURISTIC
         return result
+
+    def python_untyped_receiver_names_own_method(
+        self,
+        call_name: str,
+        module_qn: str,
+        local_var_types: dict[str, str] | None,
+        class_context: str | None,
+        language: cs.SupportedLanguage | None,
+    ) -> bool:
+        """A Python `value.m()` on a receiver nothing typed (a parameter, an
+        unannotated field: `pool.submit(...)`, `self.writer.submit(...)`)
+        whose `m` the caller's own class defines or inherits.
+
+        Only `self` is the class's instance, so such a call reaches a method
+        of the class by a coincidence of names, not evidence. A typed
+        receiver, an import and a class or module namespace answer through
+        their own paths and are not this.
+        """
+        if not class_context or cs.SEPARATOR_DOT not in call_name:
+            return False
+        parts = call_name.split(cs.SEPARATOR_DOT)
+        head = parts[0]
+        on_self = head in _PY_SELF_RECEIVERS
+        if not head.isidentifier() or (on_self and len(parts) == 2):
+            return False
+        call = _CallSite(
+            call_name,
+            module_qn,
+            local_var_types,
+            class_context,
+            None,
+            language,
+            None,
+            False,
+            cs.CallReceiver.OTHER,
+        )
+        return (
+            self._is_python_call(call)
+            and not self._receiver_is_bound(call, parts, on_self)
+            and self._method_by_mro(class_context, parts[-1]) is not None
+            and self._receiver_base_qn(head, module_qn) is None
+        )
+
+    def _reject_untyped_receiver_own_method(
+        self,
+        result: tuple[str, str] | None,
+        call_name: str,
+        module_qn: str,
+        local_var_types: dict[str, str] | None,
+        class_context: str | None,
+        language: cs.SupportedLanguage | None,
+    ) -> tuple[str, str] | None:
+        """Drop a name-only guess that lands on the caller's own class: the
+        trie bound `self.writer.submit(...)` in `Watcher.submit` to
+        `Watcher.submit`, a self-call that never happens."""
+        if (
+            result is None
+            or self.last_resolution != cs.EdgeResolution.HEURISTIC
+            or not class_context
+            or result[1].rpartition(cs.SEPARATOR_DOT)[0]
+            not in self._c3_mro(class_context)
+            or not self.python_untyped_receiver_names_own_method(
+                call_name, module_qn, local_var_types, class_context, language
+            )
+        ):
+            return result
+        logger.debug(ls.CALL_UNRESOLVED, call_name=call_name)
+        return None
 
     def _receiver_typed_by_name(self, call_name: str, caller_qn: str | None) -> bool:
         if not caller_qn or cs.SEPARATOR_DOT not in call_name:

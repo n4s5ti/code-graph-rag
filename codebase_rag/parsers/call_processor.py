@@ -7735,7 +7735,7 @@ class CallProcessor:
             )
 
         if not callee_info:
-            self._ingest_unresolved_call(ctx, call_node, call_name)
+            self._ingest_unresolved_call(ctx, call_node, call_name, call_var_types)
             return
         self._ingest_resolved_call(ctx, call_node, call_name, callee_info)
 
@@ -9659,7 +9659,11 @@ class CallProcessor:
         return callee_info
 
     def _ingest_unresolved_call(
-        self, ctx: _CallScanContext, call_node: Node, call_name: str
+        self,
+        ctx: _CallScanContext,
+        call_node: Node,
+        call_name: str,
+        call_var_types: dict[str, str] | None,
     ) -> None:
         if call_name and ctx.language not in cs.IMPORT_BOUND_CALL_LANGUAGES:
             # The callee may be defined by a file added later; keep
@@ -9692,6 +9696,9 @@ class CallProcessor:
             # it. A first-party function handed to it as an argument is still
             # invoked, so record it as referenced from this scope to keep it
             # reachable, across every flow-traced language.
+            # A call on a value nothing typed that merely shares a name with
+            # the caller's own method (`pool.submit(self._run)` in a class
+            # defining `submit`) names no callee, so the pass is a reference.
             self._ingest_argument_function_references(
                 call_node,
                 ctx.caller_spec,
@@ -9701,7 +9708,16 @@ class CallProcessor:
                 ctx.resolve_func,
                 ctx.ensure_rel,
                 ctx.caller_qn,
-                ctx.arg_ref_rel,
+                cs.RelationshipType.REFERENCES
+                if ctx.is_python
+                and self._resolver.python_untyped_receiver_names_own_method(
+                    call_name,
+                    ctx.module_qn,
+                    call_var_types,
+                    ctx.class_context,
+                    ctx.language,
+                )
+                else ctx.arg_ref_rel,
                 ctx.language,
                 caller_node=ctx.py_caller,
             )
